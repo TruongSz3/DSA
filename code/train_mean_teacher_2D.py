@@ -31,13 +31,15 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--root_path', type=str,
                     default='../data/ACDC', help='Name of Experiment')
 parser.add_argument('--exp', type=str,
-                    default='ACDC/Mean_Teacher', help='experiment_name')
+                    default='ACDC/Mean_Teacher_OptionA', help='experiment_name')
 parser.add_argument('--model', type=str,
                     default='unet', help='model_name')
 parser.add_argument('--max_iterations', type=int,
                     default=30000, help='maximum epoch number to train')
 parser.add_argument('--batch_size', type=int, default=24,
                     help='batch_size per gpu')
+parser.add_argument('--num_workers', type=int, default=4,
+                    help='number of dataloader workers')
 parser.add_argument('--deterministic', type=int,  default=1,
                     help='whether use deterministic training')
 parser.add_argument('--base_lr', type=float,  default=0.01,
@@ -61,6 +63,23 @@ parser.add_argument('--consistency', type=float,
                     default=0.1, help='consistency')
 parser.add_argument('--consistency_rampup', type=float,
                     default=200.0, help='consistency_rampup')
+# Option A: boundary-aware consistency + confidence gating
+parser.add_argument('--option_a_consistency_start', type=int, default=1000,
+                    help='start iter for Option A unsupervised loss')
+parser.add_argument('--option_a_boundary_width', type=int, default=2,
+                    help='boundary band width in pixels')
+parser.add_argument('--option_a_boundary_beta', type=float, default=1.0,
+                    help='extra weight for boundary pixels')
+parser.add_argument('--option_a_tau_in_start', type=float, default=0.95,
+                    help='initial confidence threshold for interior pixels')
+parser.add_argument('--option_a_tau_in_end', type=float, default=0.80,
+                    help='final confidence threshold for interior pixels')
+parser.add_argument('--option_a_tau_b_start', type=float, default=0.99,
+                    help='initial confidence threshold for boundary pixels')
+parser.add_argument('--option_a_tau_b_end', type=float, default=0.90,
+                    help='final confidence threshold for boundary pixels')
+parser.add_argument('--option_a_teacher_temperature', type=float, default=1.0,
+                    help='temperature applied on teacher logits')
 args = parser.parse_args()
 
 
@@ -82,11 +101,99 @@ def get_current_consistency_weight(epoch):
     return args.consistency * ramps.sigmoid_rampup(epoch, args.consistency_rampup)
 
 
+def get_current_threshold(start, end, current_iter, max_iter):
+    if max_iter <= 0:
+        return end
+    bounded_iter = max(0, min(current_iter, max_iter))
+    return start + (end - start) * (bounded_iter / float(max_iter))
+
+
+def build_boundary_band_mask(label_map, band_width):
+    if band_width <= 0:
+        return torch.zeros_like(label_map).float()
+    boundary = torch.zeros_like(label_map, dtype=torch.float32)
+    boundary[:, 1:, :] = torch.maximum(
+        boundary[:, 1:, :], (label_map[:, 1:, :] != label_map[:, :-1, :]).float())
+    boundary[:, :-1, :] = torch.maximum(
+        boundary[:, :-1, :], (label_map[:, :-1, :] != label_map[:, 1:, :]).float())
+    boundary[:, :, 1:] = torch.maximum(
+        boundary[:, :, 1:], (label_map[:, :, 1:] != label_map[:, :, :-1]).float())
+    boundary[:, :, :-1] = torch.maximum(
+        boundary[:, :, :-1], (label_map[:, :, :-1] != label_map[:, :, 1:]).float())
+
+    if band_width > 1:
+        kernel_size = 2 * band_width + 1
+        boundary = F.max_pool2d(
+            boundary.unsqueeze(1), kernel_size=kernel_size, stride=1, padding=band_width
+        ).squeeze(1)
+    return boundary
+
+
+def option_a_consistency_loss(student_logits, teacher_logits, iter_num, max_iterations):
+    if student_logits.shape[0] == 0:
+        zero_loss = student_logits.sum() * 0.0
+        zero_stat = student_logits.new_tensor(0.0)
+        return zero_loss, zero_stat, zero_stat
+
+    schedule_iter = max(0, iter_num - args.option_a_consistency_start)
+    schedule_total = max(1, max_iterations - args.option_a_consistency_start)
+
+    teacher_probs = torch.softmax(
+        teacher_logits.detach() / args.option_a_teacher_temperature, dim=1)
+    pseudo_confidence, pseudo_label = torch.max(teacher_probs, dim=1)
+
+    boundary_mask = build_boundary_band_mask(
+        pseudo_label, args.option_a_boundary_width)
+    tau_in = get_current_threshold(
+        args.option_a_tau_in_start, args.option_a_tau_in_end, schedule_iter, schedule_total)
+    tau_b = get_current_threshold(
+        args.option_a_tau_b_start, args.option_a_tau_b_end, schedule_iter, schedule_total)
+
+    threshold_map = torch.full_like(pseudo_confidence, tau_in)
+    threshold_map = torch.where(boundary_mask > 0.5,
+                                torch.full_like(threshold_map, tau_b),
+                                threshold_map)
+    confidence_mask = (pseudo_confidence >= threshold_map).float()
+    boundary_weight = 1.0 + args.option_a_boundary_beta * boundary_mask
+    valid_weight = confidence_mask * boundary_weight
+
+    per_pixel_ce = F.cross_entropy(student_logits, pseudo_label, reduction='none')
+    zero_loss = (per_pixel_ce * valid_weight).sum() / (valid_weight.sum() + 1e-6)
+
+    gate_ratio_all = confidence_mask.mean()
+    gate_ratio_boundary = (
+        confidence_mask * boundary_mask).sum() / (boundary_mask.sum() + 1e-6)
+    return zero_loss, gate_ratio_all, gate_ratio_boundary
+
+
+def validate_option_a_args():
+    threshold_values = [
+        args.option_a_tau_in_start,
+        args.option_a_tau_in_end,
+        args.option_a_tau_b_start,
+        args.option_a_tau_b_end,
+    ]
+    if any(value < 0.0 or value > 1.0 for value in threshold_values):
+        raise ValueError("Option A thresholds must be in [0, 1].")
+    if args.option_a_teacher_temperature <= 0.0:
+        raise ValueError("option_a_teacher_temperature must be > 0.")
+    if args.option_a_boundary_width < 0:
+        raise ValueError("option_a_boundary_width must be >= 0.")
+    if args.option_a_boundary_beta < 0.0:
+        raise ValueError("option_a_boundary_beta must be >= 0.")
+    if args.option_a_consistency_start < 0:
+        raise ValueError("option_a_consistency_start must be >= 0.")
+
+
+def seed_worker(worker_id):
+    random.seed(args.seed + worker_id)
+
+
 def update_ema_variables(model, ema_model, alpha, global_step):
     # Use the true average until the exponential average is more correct
     alpha = min(1 - 1 / (global_step + 1), alpha)
     for ema_param, param in zip(ema_model.parameters(), model.parameters()):
-        ema_param.data.mul_(alpha).add_(1 - alpha, param.data)
+        ema_param.data.mul_(alpha).add_(param.data, alpha=1 - alpha)
 
 
 def train(args, snapshot_path):
@@ -107,9 +214,6 @@ def train(args, snapshot_path):
     model = create_model()
     ema_model = create_model(ema=True)
 
-    def worker_init_fn(worker_id):
-        random.seed(args.seed + worker_id)
-
     db_train = BaseDataSets(base_dir=args.root_path, split="train", num=None, transform=transforms.Compose([
         RandomGenerator(args.patch_size)
     ]))
@@ -124,13 +228,14 @@ def train(args, snapshot_path):
     batch_sampler = TwoStreamBatchSampler(
         labeled_idxs, unlabeled_idxs, batch_size, batch_size-args.labeled_bs)
 
+    worker_init = seed_worker if args.num_workers > 0 else None
     trainloader = DataLoader(db_train, batch_sampler=batch_sampler,
-                             num_workers=4, pin_memory=True, worker_init_fn=worker_init_fn)
+                             num_workers=args.num_workers, pin_memory=True, worker_init_fn=worker_init)
 
     model.train()
 
     valloader = DataLoader(db_val, batch_size=1, shuffle=False,
-                           num_workers=1)
+                           num_workers=0)
 
     optimizer = optim.SGD(model.parameters(), lr=base_lr,
                           momentum=0.9, weight_decay=0.0001)
@@ -159,7 +264,6 @@ def train(args, snapshot_path):
             outputs_soft = torch.softmax(outputs, dim=1)
             with torch.no_grad():
                 ema_output = ema_model(ema_inputs)
-                ema_output_soft = torch.softmax(ema_output, dim=1)
 
             loss_ce = ce_loss(outputs[:args.labeled_bs],
                               label_batch[:][:args.labeled_bs].long())
@@ -167,11 +271,13 @@ def train(args, snapshot_path):
                 outputs_soft[:args.labeled_bs], label_batch[:args.labeled_bs].unsqueeze(1))
             supervised_loss = 0.5 * (loss_dice + loss_ce)
             consistency_weight = get_current_consistency_weight(iter_num//150)
-            if iter_num < 1000:
-                consistency_loss = 0.0
+            if iter_num < args.option_a_consistency_start:
+                consistency_loss = outputs_soft[args.labeled_bs:].sum() * 0.0
+                gate_ratio_all = torch.zeros(1, device=volume_batch.device)
+                gate_ratio_boundary = torch.zeros(1, device=volume_batch.device)
             else:
-                consistency_loss = torch.mean(
-                    (outputs_soft[args.labeled_bs:]-ema_output_soft)**2)
+                consistency_loss, gate_ratio_all, gate_ratio_boundary = option_a_consistency_loss(
+                    outputs[args.labeled_bs:], ema_output, iter_num, max_iterations)
             loss = supervised_loss + consistency_weight * consistency_loss
             optimizer.zero_grad()
             loss.backward()
@@ -190,6 +296,10 @@ def train(args, snapshot_path):
                               consistency_loss, iter_num)
             writer.add_scalar('info/consistency_weight',
                               consistency_weight, iter_num)
+            writer.add_scalar('info/gate_ratio_all',
+                              gate_ratio_all, iter_num)
+            writer.add_scalar('info/gate_ratio_boundary',
+                              gate_ratio_boundary, iter_num)
 
             logging.info(
                 'iteration %d : loss : %f, loss_ce: %f, loss_dice: %f' %
@@ -255,6 +365,7 @@ def train(args, snapshot_path):
 
 
 if __name__ == "__main__":
+    validate_option_a_args()
     if not args.deterministic:
         cudnn.benchmark = True
         cudnn.deterministic = False

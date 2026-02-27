@@ -68,8 +68,17 @@ parser.add_argument('--consistency', type=float,
                     default=0.1, help='consistency')
 parser.add_argument('--consistency_rampup', type=float,
                     default=200.0, help='consistency_rampup')
-args = parser.parse_args()
-config = get_config(args)
+
+_SWIN_ARGS = None
+_SWIN_CONFIG = None
+
+
+def get_swin_runtime_config():
+    global _SWIN_ARGS, _SWIN_CONFIG
+    if _SWIN_ARGS is None or _SWIN_CONFIG is None:
+        _SWIN_ARGS, _ = parser.parse_known_args()
+        _SWIN_CONFIG = get_config(_SWIN_ARGS)
+    return _SWIN_ARGS, _SWIN_CONFIG
 
 
 def net_factory(net_type="unet", in_chns=1, class_num=3):
@@ -87,8 +96,9 @@ def net_factory(net_type="unet", in_chns=1, class_num=3):
         net = Effi_UNet('efficientnet-b3', encoder_weights='imagenet',
                         in_channels=in_chns, classes=class_num).cuda()
     elif net_type == "ViT_Seg":
-        net = ViT_seg(config, img_size=args.patch_size,
-                      num_classes=args.num_classes).cuda()
+        swin_args, swin_config = get_swin_runtime_config()
+        net = ViT_seg(swin_config, img_size=swin_args.patch_size,
+                      num_classes=swin_args.num_classes).cuda()
     elif net_type == "pnet":
         net = PNet2D(in_chns, class_num, 64, [1, 2, 4, 8, 16]).cuda()
     elif net_type == "nnUNet":
