@@ -1,5 +1,6 @@
 from networks.efficientunet import Effi_UNet
 from networks.enet import ENet
+from networks.boundary_aware_urpc_unet import BoundaryAwareURPCUNet
 from networks.pnet import PNet2D
 from networks.boundary_aware_unet import BoundaryAwareUNet
 from networks.unet import UNet, UNet_DS, UNet_URPC, UNet_CCT
@@ -87,6 +88,8 @@ def net_factory(net_type="unet", in_chns=1, class_num=3):
         net = UNet(in_chns=in_chns, class_num=class_num).cuda()
     elif net_type == "boundary_aware_unet":
         net = BoundaryAwareUNet(in_chns=in_chns, class_num=class_num).cuda()
+    elif net_type == "boundary_aware_urpc_unet":
+        net = BoundaryAwareURPCUNet(in_chns=in_chns, class_num=class_num).cuda()
     elif net_type == "enet":
         net = ENet(in_channels=in_chns, num_classes=class_num).cuda()
     elif net_type == "unet_ds":
